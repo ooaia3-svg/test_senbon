@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0f172a">
+<link rel="manifest" href="./manifest.webmanifest">
+<title>M2 スパイク検証：ZIP取り込み・IndexedDB・画面オフ連続MP3再生</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --sub: #162032; --txt: #f8fafc;
+    --muted: #94a3b8; --blue: #38bdf8; --emerald: #34d399; --amber: #fbbf24;
+    --rose: #fb7185; --border: #334155;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Hiragino Kaku Gothic ProN", sans-serif;
+    background: var(--bg); color: var(--txt); font-size: 14px; line-height: 1.6;
+    padding: 16px; max-width: 720px; margin: 0 auto;
+  }
+  h1 { font-size: 17px; margin-bottom: 6px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px; margin-top: 14px;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .btn {
+    background: var(--sub); color: var(--txt); border: 1px solid var(--border);
+    padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer;
+  }
+  .btn.primary { background: rgba(56, 189, 248, 0.2); border-color: var(--blue); color: var(--blue); }
+  .btn.danger { border-color: var(--rose); color: var(--rose); }
+  .status {
+    margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px;
+    background: var(--sub); border-left: 3px solid var(--blue); white-space: pre-wrap;
+  }
+  .char-item {
+    background: var(--sub); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; margin-top: 10px; display: flex; gap: 12px; align-items: center;
+  }
+  .char-item img {
+    width: 72px; height: 72px; image-rendering: pixelated; object-fit: contain;
+    background: #1e293b; border-radius: 6px; flex-shrink: 0;
+  }
+  .char-meta { flex: 1; min-width: 0; }
+  .char-name { font-weight: 700; font-size: 15px; }
+  .char-title { color: var(--amber); font-size: 12.5px; font-weight: 600; }
+  audio { width: 100%; margin-top: 10px; }
+  input[type="range"] { width: 140px; }
+</style>
+</head>
+<body>
+  <h1>🧪 M2 実機スパイク検証（空アプリ枠）</h1>
+  <p class="muted">Pixel 8a で ①ZIP取り込み＆IndexedDB保存 ②画面オフ連続MP3再生 ③再生速度維持（1.3x〜1.4x）を確かめる最小実験ページです。</p>
+
+  <section class="card">
+    <strong>① キャラZIP取り込み（複数選択OK・完全端末内保存）</strong>
+    <div class="row">
+      <label class="btn primary">
+        📦 ZIPを選択して取り込み
+        <input id="zipInput" type="file" accept=".zip,application/zip" multiple hidden>
+      </label>
+      <button id="clearBtn" class="btn danger" type="button">保存データ全消去</button>
+    </div>
+    <div id="storageInfo" class="status">ストレージ確認中...</div>
+  </section>
+
+  <section class="card">
+    <strong>② 画面オフ連続再生テスト（Media Session API）</strong>
+    <div class="row">
+      <button id="playShortBtn" class="btn primary" type="button">▶ サクッと版を連続再生</button>
+      <button id="playFullBtn" class="btn primary" type="button">▶ じっくり版を連続再生</button>
+      <button id="nextBtn" class="btn" type="button">⏭ 次へ</button>
+    </div>
+    <div class="row">
+      <span>再生速度：<strong id="rateLabel">1.35x</strong></span>
+      <input id="rateSlider" type="range" min="1.0" max="1.6" step="0.05" value="1.35">
+    </div>
+    <audio id="player" controls playsinline></audio>
+    <div id="nowPlaying" class="status">未再生（ZIPを取り込んで再生ボタンを押してください）</div>
+  </section>
+
+  <section class="card">
+    <strong>③ 取り込み済みキャラ一覧（タップでドット絵切替）</strong>
+    <div id="charList" class="muted" style="margin-top:8px;">まだキャラが取り込まれていません（0体起動テストOK）。</div>
+  </section>
+
+<script>
+const DB_NAME = "yoshitsune_m2_spike_db";
+const DB_VER = 1;
+const STORE = "characters";
+
+let db = null;
+let roster = [];
+let playlist = [];
+let currentTrackIdx = -1;
+let currentObjectUrl = null;
+let skinCursor = {};
+
+const player = document.getElementById("player");
+const rateSlider = document.getElementById("rateSlider");
+const rateLabel = document.getElementById("rateLabel");
+const nowPlaying = document.getElementById("nowPlaying");
+const storageInfo = document.getElementById("storageInfo");
+const charList = document.getElementById("charList");
+
+// Service Worker (HTTPS / localhost only)
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(STORE)) {
+        req.result.createObjectStore(STORE, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbPut(record) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function dbGetAll() {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readonly");
+    const req = tx.objectStore(STORE).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbClear() {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// Pure standard Web API ZIP reader (Stored=0 and Deflate=8 via DecompressionStream)
+async function unzipEntries(arrayBuffer) {
+  const view = new DataView(arrayBuffer);
+  const bytes = new Uint8Array(arrayBuffer);
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  const minOff = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOff; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) throw new Error("ZIP形式として認識できません（破損または非ZIPファイル）");
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder("utf-8");
+  const files = {};
+
+  for (let n = 0; n < totalEntries; n++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) throw new Error("ZIPセントラルディレクトリ破損");
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localHeaderOff = view.getUint32(cdOffset + 42, true);
+    const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith("/") || name.includes("..")) continue;
+    const lNameLen = view.getUint16(localHeaderOff + 26, true);
+    const lExtraLen = view.getUint16(localHeaderOff + 28, true);
+    const dataStart = localHeaderOff + 30 + lNameLen + lExtraLen;
+    const compSlice = bytes.subarray(dataStart, dataStart + compSize);
+
+    let rawData;
+    if (method === 0) {
+      rawData = compSlice.slice();
+    } else if (method === 8) {
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("このブラウザは DecompressionStream に未対応です");
+      }
+      const ds = new DecompressionStream("deflate-raw");
+      const stream = new Blob([compSlice]).stream().pipeThrough(ds);
+      rawData = new Uint8Array(await new Response(stream).arrayBuffer());
+    } else {
+      throw new Error(`未対応のZIP圧縮方式: ${method}`);
+    }
+    files[name] = rawData;
+  }
+  return files;
+}
+
+async function refreshStorageStatus(extraMsg = "") {
+  let persistStr = "未対応";
+  if (navigator.storage && navigator.storage.persisted) {
+    const p = await navigator.storage.persisted();
+    persistStr = p ? "永続化ON（消えにくい）" : "通常キャッシュ";
+  }
+  let usageStr = "";
+  if (navigator.storage && navigator.storage.estimate) {
+    const est = await navigator.storage.estimate();
+    const mb = ((est.usage || 0) / (1024 * 1024)).toFixed(2);
+    usageStr = ` / 使用量: ${mb} MB`;
+  }
+  const lines = [`状態: ${persistStr}${usageStr} / 登録キャラ: ${roster.length}体`];
+  if (extraMsg) lines.push(extraMsg);
+  storageInfo.textContent = lines.join("\n");
+}
+
+function renderRoster() {
+  charList.textContent = "";
+  if (roster.length === 0) {
+    charList.textContent = "まだキャラが取り込まれていません（0体起動テストOK）。";
+    return;
+  }
+  roster.forEach((rec) => {
+    const c = rec.json;
+    const skins = c.skins || [];
+    const idx = skinCursor[c.id] || 0;
+    const curSkin = skins[idx];
+
+    const wrap = document.createElement("div");
+    wrap.className = "char-item";
+
+    const img = document.createElement("img");
+    if (curSkin && rec.blobs[curSkin.file]) {
+      img.src = URL.createObjectURL(rec.blobs[curSkin.file]);
+    }
+    img.alt = c.names.ja;
+    img.addEventListener("click", () => {
+      if (skins.length > 1) {
+        skinCursor[c.id] = (idx + 1) % skins.length;
+        renderRoster();
+      }
+    });
+
+    const meta = document.createElement("div");
+    meta.className = "char-meta";
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "char-name";
+    nameEl.textContent = c.names.ja;
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "char-title";
+    titleEl.textContent = c.catchy_title ? c.catchy_title.ja : "";
+
+    const skinEl = document.createElement("div");
+    skinEl.className = "muted";
+    skinEl.textContent = curSkin
+      ? `絵(${idx + 1}/${skins.length}): ${curSkin.label_ja} — ${curSkin.gear_note_ja}`
+      : "絵なし";
+
+    const audioCount = Object.keys(rec.blobs).filter((k) => k.endsWith(".mp3")).length;
+    const infoEl = document.createElement("div");
+    infoEl.className = "muted";
+    infoEl.textContent = `音声MP3: ${audioCount}本 / 絵をタップで切替`;
+
+    meta.append(nameEl, titleEl, skinEl, infoEl);
+    wrap.append(img, meta);
+    charList.appendChild(wrap);
+  });
+}
+
+function applyPlaybackRate() {
+  const r = Number(rateSlider.value);
+  rateLabel.textContent = `${r.toFixed(2)}x`;
+  player.playbackRate = r;
+  player.defaultPlaybackRate = r;
+}
+
+function playTrack(idx) {
+  if (idx < 0 || idx >= playlist.length) {
+    nowPlaying.textContent = "プレイリストの最後まで再生完了しました！";
+    return;
+  }
+  currentTrackIdx = idx;
+  const item = playlist[idx];
+  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+  currentObjectUrl = URL.createObjectURL(item.blob);
+  player.src = currentObjectUrl;
+  applyPlaybackRate();
+  player.play().catch((err) => {
+    nowPlaying.textContent = `再生開始エラー: ${err.message}`;
+  });
+  nowPlaying.textContent = `再生中 (${idx + 1}/${playlist.length}): ${item.title} [${rateSlider.value}x]`;
+
+  if ("mediaSession" in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: item.title,
+      artist: item.artist,
+      album: "日本史偉人・音声学習図鑑"
+    });
+    navigator.mediaSession.setActionHandler("nexttrack", () => playTrack(currentTrackIdx + 1));
+    navigator.mediaSession.setActionHandler("previoustrack", () => playTrack(Math.max(0, currentTrackIdx - 1)));
+  }
+}
+
+function startPlaylist(mode) {
+  playlist = [];
+  roster.forEach((rec) => {
+    const c = rec.json;
+    const key = mode === "short" ? c.audio?.ja_short : c.audio?.ja_full;
+    if (key && rec.blobs[key]) {
+      playlist.push({
+        title: `${c.names.ja}（${mode === "short" ? "サクッと" : "じっくり"}）`,
+        artist: c.catchy_title?.ja || "日本史偉人図鑑",
+        blob: rec.blobs[key]
+      });
+    }
+  });
+  if (playlist.length === 0) {
+    nowPlaying.textContent = "再生できるMP3がありません。先にZIPを取り込んでください。";
+    return;
+  }
+  playTrack(0);
+}
+
+player.addEventListener("ended", () => {
+  if (currentTrackIdx + 1 < playlist.length) {
+    playTrack(currentTrackIdx + 1);
+  } else {
+    nowPlaying.textContent = "連続再生テスト完了！（全トラック終了）";
+  }
+});
+
+player.addEventListener("play", applyPlaybackRate);
+rateSlider.addEventListener("input", applyPlaybackRate);
+document.getElementById("playShortBtn").addEventListener("click", () => startPlaylist("short"));
+document.getElementById("playFullBtn").addEventListener("click", () => startPlaylist("full"));
+document.getElementById("nextBtn").addEventListener("click", () => playTrack(currentTrackIdx + 1));
+
+document.getElementById("zipInput").addEventListener("change", async (e) => {
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  const logs = [];
+  for (const file of files) {
+    try {
+      const buf = await file.arrayBuffer();
+      const entries = await unzipEntries(buf);
+      if (!entries["character.json"]) throw new Error("character.json が見つかりません");
+      const json = JSON.parse(new TextDecoder("utf-8").decode(entries["character.json"]));
+      if (!json.id || !json.names?.ja) throw new Error("character.json の必須キー不足");
+
+      const blobs = {};
+      for (const [path, data] of Object.entries(entries)) {
+        if (path.endsWith(".png")) blobs[path] = new Blob([data], { type: "image/png" });
+        else if (path.endsWith(".mp3")) blobs[path] = new Blob([data], { type: "audio/mpeg" });
+      }
+      await dbPut({ id: json.id, json, blobs, importedAt: Date.now() });
+      logs.push(`✅ ${file.name} ➔ ${json.names.ja}（画像/MP3 計${Object.keys(blobs).length}件）`);
+    } catch (err) {
+      logs.push(`❌ ${file.name}: ${err.message}`);
+    }
+  }
+  e.target.value = "";
+  roster = await dbGetAll();
+  renderRoster();
+  await refreshStorageStatus(logs.join("\n"));
+});
+
+document.getElementById("clearBtn").addEventListener("click", async () => {
+  await dbClear();
+  roster = [];
+  renderRoster();
+  await refreshStorageStatus("保存データを全消去しました。");
+});
+
+(async () => {
+  db = await openDB();
+  if (navigator.storage && navigator.storage.persist) {
+    await navigator.storage.persist().catch(() => {});
+  }
+  roster = await dbGetAll();
+  renderRoster();
+  await refreshStorageStatus("準備完了！ZIPを取り込んでテストできます。");
+})();
+</script>
+</body>
+</html>

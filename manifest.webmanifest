@@ -1,0 +1,10 @@
+{
+  "name": "日本史偉人・音声学習図鑑（M2スパイク）",
+  "short_name": "偉人図鑑M2",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "any",
+  "icons": []
+}
