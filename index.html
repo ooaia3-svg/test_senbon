@@ -4,8 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f172a">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
 <link rel="manifest" href="./manifest.webmanifest">
-<title>M2 スパイク検証：ZIP取り込み・IndexedDB・画面オフ連続MP3再生</title>
+<title>M2 スパイク検証 v3：画面オフ連続再生＆アイコン対応</title>
 <style>
   :root {
     --bg: #0f172a; --card: #1e293b; --sub: #162032; --txt: #f8fafc;
@@ -18,7 +20,8 @@
     background: var(--bg); color: var(--txt); font-size: 14px; line-height: 1.6;
     padding: 16px; max-width: 720px; margin: 0 auto;
   }
-  h1 { font-size: 17px; margin-bottom: 6px; }
+  h1 { font-size: 17px; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
+  h1 img { width: 28px; height: 28px; border-radius: 6px; }
   .muted { color: var(--muted); font-size: 12.5px; }
   .card {
     background: var(--card); border: 1px solid var(--border);
@@ -30,6 +33,7 @@
     padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer;
   }
   .btn.primary { background: rgba(56, 189, 248, 0.2); border-color: var(--blue); color: var(--blue); }
+  .btn.active { background: rgba(52, 211, 153, 0.2); border-color: var(--emerald); color: var(--emerald); }
   .btn.danger { border-color: var(--rose); color: var(--rose); }
   .status {
     margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px;
@@ -51,8 +55,8 @@
 </style>
 </head>
 <body>
-  <h1>🧪 M2 実機スパイク検証（空アプリ枠）</h1>
-  <p class="muted">Pixel 8a で ①ZIP取り込み＆IndexedDB保存 ②画面オフ連続MP3再生 ③再生速度維持（1.3x〜1.4x）を確かめる最小実験ページです。</p>
+  <h1><img src="./icons/icon-192.png" alt="icon"> M2 実機スパイク検証 v3（画面オフ連続再生対策済）</h1>
+  <p class="muted">Pixel 8a で ①アイコン付PWAインストール ②画面オフ連続MP3再生（曲送り停止対策） ③再生速度維持（1.35x）を確かめる実験ページです。</p>
 
   <section class="card">
     <strong>① キャラZIP取り込み（複数選択OK・完全端末内保存）</strong>
@@ -67,22 +71,27 @@
   </section>
 
   <section class="card">
-    <strong>② 画面オフ連続再生テスト（Media Session API）</strong>
+    <strong>② 画面オフ連続再生テスト（対策2モード切替可）</strong>
+    <div class="row">
+      <button id="modeMseBtn" class="btn active" type="button">連続ストリーム結合（推奨）</button>
+      <button id="modeRamBtn" class="btn" type="button">メモリ先読み切替</button>
+    </div>
     <div class="row">
       <button id="playShortBtn" class="btn primary" type="button">▶ サクッと版を連続再生</button>
       <button id="playFullBtn" class="btn primary" type="button">▶ じっくり版を連続再生</button>
+      <button id="prevBtn" class="btn" type="button">⏮ 前へ</button>
       <button id="nextBtn" class="btn" type="button">⏭ 次へ</button>
     </div>
     <div class="row">
       <span>再生速度：<strong id="rateLabel">1.35x</strong></span>
       <input id="rateSlider" type="range" min="1.0" max="1.6" step="0.05" value="1.35">
     </div>
-    <audio id="player" controls playsinline></audio>
+    <audio id="player" controls playsinline preload="auto"></audio>
     <div id="nowPlaying" class="status">未再生（ZIPを取り込んで再生ボタンを押してください）</div>
   </section>
 
   <section class="card">
-    <strong>③ 取り込み済みキャラ一覧（タップでドット絵切替）</strong>
+    <strong>③ 取り込み済みキャラ一覧（絵をタップで切替）</strong>
     <div id="charList" class="muted" style="margin-top:8px;">まだキャラが取り込まれていません（0体起動テストOK）。</div>
   </section>
 
@@ -93,9 +102,11 @@ const STORE = "characters";
 
 let db = null;
 let roster = [];
-let playlist = [];
+let playlist = [];          // [{ title, artist, ramBytes, url }]
+let trackBounds = [];       // [{ start, end, title, artist }] for MSE mode
+let playEngineMode = "mse"; // "mse" | "ram"
 let currentTrackIdx = -1;
-let currentObjectUrl = null;
+let activeMseUrl = null;
 let skinCursor = {};
 
 const player = document.getElementById("player");
@@ -104,8 +115,9 @@ const rateLabel = document.getElementById("rateLabel");
 const nowPlaying = document.getElementById("nowPlaying");
 const storageInfo = document.getElementById("storageInfo");
 const charList = document.getElementById("charList");
+const modeMseBtn = document.getElementById("modeMseBtn");
+const modeRamBtn = document.getElementById("modeRamBtn");
 
-// Service Worker (HTTPS / localhost only)
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
@@ -150,11 +162,30 @@ function dbClear() {
   });
 }
 
-// Pure standard Web API ZIP reader (Stored=0 and Deflate=8 via DecompressionStream)
+// Strip ID3v2 header and ID3v1 footer for clean gapless MP3 concatenation
+function stripId3Tags(bytes) {
+  let start = 0;
+  let end = bytes.length;
+  if (end >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const size =
+      ((bytes[6] & 0x7f) << 21) |
+      ((bytes[7] & 0x7f) << 14) |
+      ((bytes[8] & 0x7f) << 7) |
+      (bytes[9] & 0x7f);
+    start = Math.min(end, 10 + size);
+  }
+  if (end - start >= 128 &&
+      bytes[end - 128] === 0x54 &&
+      bytes[end - 127] === 0x41 &&
+      bytes[end - 126] === 0x47) {
+    end -= 128;
+  }
+  return bytes.subarray(start, end);
+}
+
 async function unzipEntries(arrayBuffer) {
   const view = new DataView(arrayBuffer);
   const bytes = new Uint8Array(arrayBuffer);
-  // Locate End of Central Directory (0x06054b50)
   let eocdOffset = -1;
   const minOff = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minOff; i--) {
@@ -217,7 +248,8 @@ async function refreshStorageStatus(extraMsg = "") {
     const mb = ((est.usage || 0) / (1024 * 1024)).toFixed(2);
     usageStr = ` / 使用量: ${mb} MB`;
   }
-  const lines = [`状態: ${persistStr}${usageStr} / 登録キャラ: ${roster.length}体`];
+  const mseOk = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
+  const lines = [`状態: ${persistStr}${usageStr} / 登録キャラ: ${roster.length}体 / MSE(MP3): ${mseOk ? "対応" : "非対応"}`];
   if (extraMsg) lines.push(extraMsg);
   storageInfo.textContent = lines.join("\n");
 }
@@ -282,68 +314,228 @@ function applyPlaybackRate() {
   rateLabel.textContent = `${r.toFixed(2)}x`;
   player.playbackRate = r;
   player.defaultPlaybackRate = r;
+  if ("mediaSession" in navigator && navigator.mediaSession.setPositionState && Number.isFinite(player.duration) && player.duration > 0) {
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: player.duration,
+        playbackRate: r,
+        position: Math.min(player.currentTime, player.duration)
+      });
+    } catch (_) {}
+  }
 }
 
-function playTrack(idx) {
+function updateMediaSession(title, artist) {
+  if (!("mediaSession" in navigator)) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title,
+    artist,
+    album: "日本史偉人・音声学習図鑑",
+    artwork: [
+      { src: "./icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { src: "./icons/icon-512.png", sizes: "512x512", type: "image/png" }
+    ]
+  });
+  navigator.mediaSession.playbackState = player.paused ? "paused" : "playing";
+  navigator.mediaSession.setActionHandler("play", () => {
+    player.play().catch(() => {});
+    navigator.mediaSession.playbackState = "playing";
+  });
+  navigator.mediaSession.setActionHandler("pause", () => {
+    player.pause();
+    navigator.mediaSession.playbackState = "paused";
+  });
+  navigator.mediaSession.setActionHandler("nexttrack", () => jumpTrack(1));
+  navigator.mediaSession.setActionHandler("previoustrack", () => jumpTrack(-1));
+  navigator.mediaSession.setActionHandler("seekto", (d) => {
+    if (d.seekTime != null && Number.isFinite(d.seekTime)) {
+      player.currentTime = d.seekTime;
+      applyPlaybackRate();
+    }
+  });
+}
+
+function cleanupUrls() {
+  if (activeMseUrl) {
+    URL.revokeObjectURL(activeMseUrl);
+    activeMseUrl = null;
+  }
+  playlist.forEach((p) => {
+    if (p.url) URL.revokeObjectURL(p.url);
+    p.url = null;
+  });
+}
+
+// Mode 1: Single continuous MediaSource stream (NO src switch between tracks!)
+async function startMsePlayback() {
+  const ms = new MediaSource();
+  activeMseUrl = URL.createObjectURL(ms);
+  trackBounds = [];
+  currentTrackIdx = 0;
+
+  player.src = activeMseUrl;
+
+  await new Promise((resolve, reject) => {
+    ms.addEventListener("sourceopen", async () => {
+      try {
+        const sb = ms.addSourceBuffer("audio/mpeg");
+        sb.mode = "sequence";
+        for (const item of playlist) {
+          const start = sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : 0;
+          const clean = stripId3Tags(item.ramBytes);
+          await new Promise((res, rej) => {
+            const onEnd = () => { sb.removeEventListener("updateend", onEnd); sb.removeEventListener("error", onErr); res(); };
+            const onErr = (e) => { sb.removeEventListener("updateend", onEnd); sb.removeEventListener("error", onErr); rej(e); };
+            sb.addEventListener("updateend", onEnd);
+            sb.addEventListener("error", onErr);
+            sb.appendBuffer(clean);
+          });
+          const end = sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : start;
+          trackBounds.push({ start, end, title: item.title, artist: item.artist });
+        }
+        ms.endOfStream();
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    }, { once: true });
+  });
+
+  applyPlaybackRate();
+  await player.play();
+  syncMseMetadata(true);
+}
+
+function syncMseMetadata(force = false) {
+  if (playEngineMode !== "mse" || !trackBounds.length) return;
+  const t = player.currentTime;
+  let idx = trackBounds.findIndex((b) => t >= b.start - 0.1 && t < b.end);
+  if (idx < 0) idx = trackBounds.length - 1;
+  if (force || idx !== currentTrackIdx) {
+    currentTrackIdx = idx;
+    const b = trackBounds[idx];
+    nowPlaying.textContent = `[連続ストリーム] 再生中 (${idx + 1}/${trackBounds.length}): ${b.title} [${rateSlider.value}x]`;
+    updateMediaSession(b.title, b.artist);
+  }
+}
+
+// Mode 2: RAM pre-materialized ObjectURLs (zero IndexedDB read while screen is off)
+async function playRamTrack(idx) {
   if (idx < 0 || idx >= playlist.length) {
-    nowPlaying.textContent = "プレイリストの最後まで再生完了しました！";
+    nowPlaying.textContent = "[メモリ切替] プレイリストの最後まで再生完了しました！";
     return;
   }
   currentTrackIdx = idx;
   const item = playlist[idx];
-  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
-  currentObjectUrl = URL.createObjectURL(item.blob);
-  player.src = currentObjectUrl;
-  applyPlaybackRate();
-  player.play().catch((err) => {
-    nowPlaying.textContent = `再生開始エラー: ${err.message}`;
+  player.src = item.url;
+  player.load();
+  await new Promise((resolve) => {
+    const done = () => { player.removeEventListener("loadedmetadata", done); resolve(); };
+    player.addEventListener("loadedmetadata", done, { once: true });
+    setTimeout(resolve, 600);
   });
-  nowPlaying.textContent = `再生中 (${idx + 1}/${playlist.length}): ${item.title} [${rateSlider.value}x]`;
-
-  if ("mediaSession" in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: item.title,
-      artist: item.artist,
-      album: "日本史偉人・音声学習図鑑"
-    });
-    navigator.mediaSession.setActionHandler("nexttrack", () => playTrack(currentTrackIdx + 1));
-    navigator.mediaSession.setActionHandler("previoustrack", () => playTrack(Math.max(0, currentTrackIdx - 1)));
+  applyPlaybackRate();
+  try {
+    await player.play();
+    nowPlaying.textContent = `[メモリ切替] 再生中 (${idx + 1}/${playlist.length}): ${item.title} [${rateSlider.value}x]`;
+    updateMediaSession(item.title, item.artist);
+  } catch (err) {
+    nowPlaying.textContent = `再生開始エラー: ${err.message}`;
   }
 }
 
-function startPlaylist(mode) {
+function jumpTrack(delta) {
+  if (!playlist.length) return;
+  const target = Math.max(0, Math.min(playlist.length - 1, currentTrackIdx + delta));
+  if (playEngineMode === "mse" && trackBounds[target]) {
+    player.currentTime = trackBounds[target].start + 0.05;
+    applyPlaybackRate();
+    syncMseMetadata(true);
+  } else {
+    playRamTrack(target);
+  }
+}
+
+async function startPlaylist(mode) {
+  cleanupUrls();
   playlist = [];
-  roster.forEach((rec) => {
+  trackBounds = [];
+
+  // Materialize ALL MP3 bytes into RAM while screen is ON
+  for (const rec of roster) {
     const c = rec.json;
     const key = mode === "short" ? c.audio?.ja_short : c.audio?.ja_full;
     if (key && rec.blobs[key]) {
+      const ab = await rec.blobs[key].arrayBuffer();
+      const ramBytes = new Uint8Array(ab);
+      const ramBlob = new Blob([ramBytes], { type: "audio/mpeg" });
       playlist.push({
         title: `${c.names.ja}（${mode === "short" ? "サクッと" : "じっくり"}）`,
         artist: c.catchy_title?.ja || "日本史偉人図鑑",
-        blob: rec.blobs[key]
+        ramBytes,
+        url: URL.createObjectURL(ramBlob)
       });
     }
-  });
+  }
+
   if (playlist.length === 0) {
     nowPlaying.textContent = "再生できるMP3がありません。先にZIPを取り込んでください。";
     return;
   }
-  playTrack(0);
+
+  const canMse = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
+  if (playEngineMode === "mse" && canMse) {
+    try {
+      nowPlaying.textContent = "連続ストリーム結合中（画面ONのままお待ちください）...";
+      await startMsePlayback();
+      return;
+    } catch (err) {
+      nowPlaying.textContent = `連続ストリーム非対応/エラー(${err.message}) ➔ メモリ先読み切替へ自動フォールバックします`;
+      playEngineMode = "ram";
+    }
+  }
+  await playRamTrack(0);
 }
 
+player.addEventListener("timeupdate", () => {
+  if (playEngineMode === "mse") syncMseMetadata(false);
+});
+
 player.addEventListener("ended", () => {
-  if (currentTrackIdx + 1 < playlist.length) {
-    playTrack(currentTrackIdx + 1);
+  if (playEngineMode === "mse") {
+    nowPlaying.textContent = "[連続ストリーム] 全トラック再生完了しました！";
+    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "none";
+  } else if (currentTrackIdx + 1 < playlist.length) {
+    playRamTrack(currentTrackIdx + 1);
   } else {
-    nowPlaying.textContent = "連続再生テスト完了！（全トラック終了）";
+    nowPlaying.textContent = "[メモリ切替] 全トラック再生完了しました！";
   }
 });
 
-player.addEventListener("play", applyPlaybackRate);
+player.addEventListener("play", () => {
+  applyPlaybackRate();
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+});
+player.addEventListener("pause", () => {
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+});
+
 rateSlider.addEventListener("input", applyPlaybackRate);
+modeMseBtn.addEventListener("click", () => {
+  playEngineMode = "mse";
+  modeMseBtn.classList.add("active");
+  modeRamBtn.classList.remove("active");
+});
+modeRamBtn.addEventListener("click", () => {
+  playEngineMode = "ram";
+  modeRamBtn.classList.add("active");
+  modeMseBtn.classList.remove("active");
+});
+
 document.getElementById("playShortBtn").addEventListener("click", () => startPlaylist("short"));
 document.getElementById("playFullBtn").addEventListener("click", () => startPlaylist("full"));
-document.getElementById("nextBtn").addEventListener("click", () => playTrack(currentTrackIdx + 1));
+document.getElementById("prevBtn").addEventListener("click", () => jumpTrack(-1));
+document.getElementById("nextBtn").addEventListener("click", () => jumpTrack(1));
 
 document.getElementById("zipInput").addEventListener("change", async (e) => {
   const files = Array.from(e.target.files || []);
@@ -388,7 +580,7 @@ document.getElementById("clearBtn").addEventListener("click", async () => {
   }
   roster = await dbGetAll();
   renderRoster();
-  await refreshStorageStatus("準備完了！ZIPを取り込んでテストできます。");
+  await refreshStorageStatus("準備完了！アイコン付PWA＆連続ストリーム結合モードでテストできます。");
 })();
 </script>
 </body>
